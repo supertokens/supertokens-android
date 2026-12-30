@@ -34,6 +34,8 @@ import java.util.concurrent.locks.ReentrantReadWriteLock;
 public class SuperTokensHttpURLConnection {
     private static final Object refreshTokenLock = new Object();
     private static final ReentrantReadWriteLock refreshAPILock = new ReentrantReadWriteLock();
+    // Without a limit, one stalled connection would block every refresh in the process.
+    static volatile int refreshTimeoutMillis = 60000;
 
     private static void setAuthorizationHeaderIfRequired(SuperTokensCustomHttpURLConnection connection, SuperTokens.SessionSnapshot snapshot) {
         String authHeader = snapshot.authorization(false);
@@ -263,12 +265,13 @@ public class SuperTokensHttpURLConnection {
     }
 
     static Utils.Unauthorised onUnauthorisedResponse(Utils.LocalSessionState preRequestLocalSessionState, Context applicationContext) {
+        Utils.Unauthorised nested = RefreshCoordinator.resolveNested(applicationContext, preRequestLocalSessionState);
+        if (nested != null) return nested;
         // this is intentionally not put in a loop because the loop in other projects is because locking has a timeout
         HttpURLConnection refreshTokenConnection = null;
         SessionStore.Change change = null;
         try {
-            refreshAPILock.writeLock().lock();
-            SessionStore.enterRefreshLock();
+            RefreshCoordinator.lock(refreshAPILock);
             Utils.LocalSessionState postLockLocalSessionState = Utils.getLocalSessionState(applicationContext);
             if (postLockLocalSessionState.snapshot != preRequestLocalSessionState.snapshot) {
                 return new Utils.Unauthorised(Utils.Unauthorised.UnauthorisedStatus.RETRY);
@@ -282,6 +285,8 @@ public class SuperTokensHttpURLConnection {
             URL refreshTokenUrl = new URL(SuperTokens.refreshTokenUrl);
             refreshTokenConnection = (HttpURLConnection) refreshTokenUrl.openConnection();
             refreshTokenConnection.setRequestMethod("POST");
+            refreshTokenConnection.setConnectTimeout(refreshTimeoutMillis);
+            refreshTokenConnection.setReadTimeout(refreshTimeoutMillis);
 
             if (preRequestLocalSessionState.status == Utils.LocalSessionStateStatus.EXISTS) {
                 String antiCSRFToken = postLockLocalSessionState.snapshot.antiCsrfToken;
@@ -309,6 +314,7 @@ public class SuperTokensHttpURLConnection {
             change = SessionStore.response(applicationContext, postLockLocalSessionState.snapshot.generation,
                     new SuperTokensCustomHttpURLConnection(refreshTokenConnection, applicationContext, false, postLockLocalSessionState.snapshot), true, false, false);
             if (change == null) return new Utils.Unauthorised(Utils.Unauthorised.UnauthorisedStatus.RETRY);
+            if (change.incompleteRefresh) throw new IOException("Refresh response is missing the refresh token");
             final URL responseUrl = refreshTokenUrl;
             final HttpURLConnection responseConnection = refreshTokenConnection;
             SessionStore.saveCookies(change, new SessionStore.CookieWrite() {
@@ -351,8 +357,7 @@ public class SuperTokensHttpURLConnection {
             return new Utils.Unauthorised(Utils.Unauthorised.UnauthorisedStatus.API_ERROR, ioe);
 
         } finally {
-            refreshAPILock.writeLock().unlock();
-            SessionStore.leaveRefreshLock();
+            RefreshCoordinator.unlock(refreshAPILock);
             if ( refreshTokenConnection != null ) {
                 refreshTokenConnection.disconnect();
             }

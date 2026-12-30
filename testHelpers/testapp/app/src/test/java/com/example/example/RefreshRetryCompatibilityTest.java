@@ -188,7 +188,7 @@ public class RefreshRetryCompatibilityTest {
         assertTrue("refresh 401 without front-token must propagate IOException", threwIOException);
         assertTrue("credentials must remain unchanged", before.equals(preferences.getAll()));
         assertTrue(SuperTokens.doesSessionExist(context));
-        assertEquals(Collections.singletonList(EventHandler.EventType.UNAUTHORISED), events);
+        assertTrue(events.isEmpty());
     }
 
     @Test public void refresh401WithFrontTokenRemoveEndsSession() throws Exception {
@@ -214,9 +214,8 @@ public class RefreshRetryCompatibilityTest {
                 Collections.singletonList(EventHandler.EventType.ACCESS_TOKEN_PAYLOAD_UPDATED));
     }
 
-    @Test public void successfulRefreshWithoutFrontTokenEmitsLegacySignOut() throws Exception {
-        refreshMatrix(401, 200, "absent", true, 200,
-                Arrays.asList(EventHandler.EventType.SIGN_OUT, EventHandler.EventType.REFRESH_SESSION));
+    @Test public void successfulRefreshWithoutAnyTokensFailsAndPreservesSession() throws Exception {
+        refreshMatrix(401, 200, "absent", true, -1, Collections.emptyList());
     }
 
     @Test public void successfulRefreshWithRotationEmitsRefresh() throws Exception {
@@ -229,7 +228,7 @@ public class RefreshRetryCompatibilityTest {
     }
 
     @Test public void forbiddenRefreshWithoutFrontTokenPreservesSession() throws Exception {
-        refreshMatrix(401, 403, "absent", true, -1, Collections.singletonList(EventHandler.EventType.SIGN_OUT));
+        refreshMatrix(401, 403, "absent", true, -1, Collections.emptyList());
     }
 
     @Test public void forbiddenRefreshWithRemoveEndsSession() throws Exception {
@@ -237,7 +236,7 @@ public class RefreshRetryCompatibilityTest {
     }
 
     @Test public void configuredExpiryWithoutFrontTokenPreservesSession() throws Exception {
-        refreshMatrix(419, 419, "absent", true, -1, Collections.singletonList(EventHandler.EventType.UNAUTHORISED));
+        refreshMatrix(419, 419, "absent", true, -1, Collections.emptyList());
     }
 
     private void refreshMatrix(int expiry, int refreshStatus, String front, boolean exists, int result,

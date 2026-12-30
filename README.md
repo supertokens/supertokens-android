@@ -78,16 +78,21 @@ listeners because its arguments contain no accepted transition snapshot.
 Each intercepted request and retry captures one snapshot for its headers and
 response ownership. Responses processed after replacement/clear cannot write tokens,
 manually save cookies, or emit session events. A callback already selected for an
-earlier accepted response may overlap a later replacement. Refreshes still use the existing
-transport-specific refresh locks. Token rotations within an owned session keep the
+earlier accepted response may overlap a later replacement. Only one refresh runs at a
+time per process, whether an OkHttp request, an HttpURLConnection request or an explicit
+call starts it; callers that waited reuse its new tokens. A refresh requested from inside a refresh
+(for example by a `CustomHeaderProvider`) on the same thread fails instead of starting
+another. Token rotations within an owned session keep the
 generation; immutable snapshot identity detects an intervening rotation when
 deduplicating refreshes (not millisecond timestamps). SDK-observed creation and
 removal also advance the generation. When importing/replacing a session, always use
 `installSession`; a response carrying rotated tokens is not a replacement API.
 
 The existing SharedPreferences keys are unchanged. Each accepted change uses one
-editor and `apply()`: memory is published atomically without synchronous main-thread
-disk I/O. As before, immediate process death can lose a pending disk write. This is
+editor, so memory is published atomically. Refresh responses use `commit()` on the thread
+that refreshed, so the new tokens are on disk before the refresh is reported as successful.
+Other changes use `apply()` and avoid synchronous disk I/O; immediate process death can
+lose those pending writes. This is
 not a cross-process transaction or crash-recovery journal. Direct preference writes
 are unsupported; deprecated token writers still work but each partial write advances
 the generation. Migrate multi-token writes to `installSession` for atomicity.
@@ -102,7 +107,7 @@ session state. The HttpURLConnection manual cookie-path workaround is ownership
 checked and serialized with session replacement; custom cookie handlers should
 not block waiting for session-changing work on another thread.
 
-For compatibility, a refresh response without a `front-token` can emit a legacy
-`UNAUTHORISED` or `SIGN_OUT` event without clearing the session. `SessionEvent`
-carries the actual snapshot and generation; its event type alone does not establish
-that credentials were removed.
+A failed refresh that does not clear the session (a server error, a timeout, or a 401
+without a `front-token` header) keeps the tokens and emits no `UNAUTHORISED` or `SIGN_OUT`
+event. In header mode, a successful refresh response without a new refresh token is
+treated as a failed refresh.
