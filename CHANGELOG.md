@@ -6,6 +6,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changes
+
+- Only one session refresh now runs at a time across OkHttp, `HttpURLConnection` and explicit refresh calls. Previously two could run at once with the same refresh token, which could sign the user out.
+- Refreshed tokens are written to disk together, before the refresh is reported as successful.
+- `SIGN_OUT` and `UNAUTHORISED` are no longer fired when a refresh fails but the session is kept, for example on a 503.
+- In header mode, a refresh response that lacks any session token is now treated as a failed refresh. A new access token is never stored without its refresh token; a new refresh token is always kept.
+- `attemptRefreshingSession` and `doesSessionExist` return `false` if a refresh they waited for ended the session.
+- Refresh requests made through `HttpURLConnection` now time out after 60 seconds.
+
 ## [0.5.4] - 2025-03-26
 
 ### Changes

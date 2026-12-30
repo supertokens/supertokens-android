@@ -605,7 +605,8 @@ public class SessionTransportGenerationTest {
     }
 
     @Test public void refreshReadTimeoutPreservesSessionAndLaterRecovers() throws Exception {
-        Assume.assumeTrue(transport.equals("okhttp") || "500".equals(System.getProperty("sun.net.client.defaultReadTimeout")));
+        // The SDK sets its own timeout on HttpURLConnection refreshes; RefreshCoordinationTest covers it.
+        Assume.assumeTrue(transport.equals("okhttp"));
         client = client.newBuilder().readTimeout(500, TimeUnit.MILLISECONDS).build();
         AtomicInteger refreshes = new AtomicInteger();
         long generation = SuperTokens.getSessionSnapshot(context).generation;
@@ -696,14 +697,8 @@ public class SessionTransportGenerationTest {
         assertEquals(before.refreshToken, after.refreshToken);
         assertEquals(before.frontToken, after.frontToken);
         assertEquals(before.antiCsrfToken, after.antiCsrfToken);
-        assertEquals(java.util.Collections.singletonList(EventHandler.EventType.UNAUTHORISED), events);
-        assertEquals(1, notifications.size());
-        assertEquals(EventHandler.EventType.UNAUTHORISED, notifications.get(0).type);
-        assertEquals(before.generation, notifications.get(0).generation);
-        assertEquals(before.accessToken, notifications.get(0).snapshot.accessToken);
-        assertEquals(before.refreshToken, notifications.get(0).snapshot.refreshToken);
-        assertEquals(before.frontToken, notifications.get(0).snapshot.frontToken);
-        assertEquals(before.antiCsrfToken, notifications.get(0).snapshot.antiCsrfToken);
+        assertTrue(events.isEmpty());
+        assertTrue(notifications.isEmpty());
         assertTrue("refresh 401 without front-token must propagate IOException", threwIOException);
     }
 

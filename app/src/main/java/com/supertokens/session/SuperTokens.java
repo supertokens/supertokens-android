@@ -221,7 +221,7 @@ public class SuperTokens {
             if (accessTokenExpiry < System.currentTimeMillis()) {
                 Utils.LocalSessionState localSessionState = Utils.getLocalSessionState(context);
                 Utils.Unauthorised response = SuperTokensHttpURLConnection.onUnauthorisedResponse(localSessionState, context);
-                return response.status == Utils.Unauthorised.UnauthorisedStatus.RETRY;
+                return isSessionUsable(response, context);
             }
         } catch (JSONException e) {
             return false;
@@ -322,7 +322,13 @@ public class SuperTokens {
             throw unauthorisedResponse.error;
         }
 
-        return unauthorisedResponse.status == Utils.Unauthorised.UnauthorisedStatus.RETRY;
+        return isSessionUsable(unauthorisedResponse, context);
+    }
+
+    // RETRY only means the session changed; another caller's refresh may have ended it.
+    private static boolean isSessionUsable(Utils.Unauthorised refreshResult, Context context) {
+        return refreshResult.status == Utils.Unauthorised.UnauthorisedStatus.RETRY
+                && SessionStore.read(context).doesSessionExist();
     }
 
     public static String getUserId(Context context) {

@@ -67,6 +67,10 @@ final class SessionStore {
     private static String nonempty(String value) { return value == null || value.length() == 0 ? null : value; }
 
     private static Change write(Context context, SuperTokens.SessionSnapshot next) {
+        return write(context, next, false);
+    }
+
+    private static Change write(Context context, SuperTokens.SessionSnapshot next, boolean durable) {
         SharedPreferences.Editor e = Utils.getSharedPreferences(context).edit();
         e.putString(key(Constants.ACCESS_TOKEN_PREFS_KEY), next.accessToken);
         e.putString(key(Constants.REFRESH_TOKEN_PREFS_KEY), next.refreshToken);
@@ -77,7 +81,12 @@ final class SessionStore {
         // apply invokes preference listeners synchronously on the main thread.
         snapshot = next;
         try {
-            e.apply();
+            if (!durable) {
+                e.apply();
+            } else if (!e.commit()) {
+                // Keep the new tokens in memory: the server has already replaced the ones on disk.
+                System.err.println("SuperTokens: could not save the refreshed session to disk");
+            }
         } catch (RuntimeException | Error failure) {
             // A custom editor or listener can fail before or after publishing preferences.
             // Re-read the actual values without reusing a generation that may have escaped.
@@ -118,13 +127,9 @@ final class SessionStore {
     }
 
     static Change response(Context context, long generation, SuperTokensCustomHttpURLConnection response, boolean refresh, boolean legacy) throws IOException {
-        return response(context, generation, response, refresh, legacy, true);
-    }
-
-    static Change response(Context context, long generation, SuperTokensCustomHttpURLConnection response, boolean refresh, boolean legacy, boolean refreshSuccess) throws IOException {
         return response(context, generation, response.getHeaderField(Constants.ACCESS_TOKEN_HEADER_KEY),
                 response.getHeaderField(Constants.REFRESH_TOKEN_HEADER_KEY), response.getHeaderField(Constants.FRONT_TOKEN_HEADER_KEY),
-                response.getHeaderField(Constants.CSRF_HEADER_KEY), response.getResponseCode(), refresh, legacy, refreshSuccess);
+                response.getHeaderField(Constants.CSRF_HEADER_KEY), response.getResponseCode(), refresh, legacy, true);
     }
 
     private static Change response(Context context, long generation, String access, String refreshToken,
@@ -149,7 +154,8 @@ final class SessionStore {
                         remove ? null : front == null ? old.lastAccessTokenUpdate : Long.toString(System.currentTimeMillis()));
                 boolean payloadChanged = front != null && old.frontToken != null && !"remove".equalsIgnoreCase(front)
                         && FrontToken.payloadChanged(old.frontToken, front);
-                change = write(context, next);
+                // Losing a rotated refresh token signs the user out, so it must be on disk before we report success.
+                change = write(context, next, refresh);
                 if (!refresh && !legacy && remove && old.doesSessionExist()) {
                     change.events.add(status == SuperTokens.config.sessionExpiredStatusCode ? EventHandler.EventType.UNAUTHORISED : EventHandler.EventType.SIGN_OUT);
                 } else if (!refresh && !legacy && created) {
@@ -160,7 +166,7 @@ final class SessionStore {
             }
             if (refresh && !legacy) {
                 boolean frontExistsForEvent = front != null && !"remove".equalsIgnoreCase(front);
-                if (old.doesSessionExist() && !frontExistsForEvent) {
+                if (old.doesSessionExist() && !change.next.doesSessionExist() && !frontExistsForEvent) {
                     change.events.add(status == SuperTokens.config.sessionExpiredStatusCode
                             ? EventHandler.EventType.UNAUTHORISED : EventHandler.EventType.SIGN_OUT);
                 } else if (!old.doesSessionExist() && frontExistsForEvent) {
@@ -173,6 +179,57 @@ final class SessionStore {
         }
         wakeWaiters();
         return change;
+    }
+
+    /** @param sentAuthorization the Authorization header that was sent, which app code may have replaced */
+    static Change refreshResponse(Context context, SuperTokens.SessionSnapshot sent, String sentAuthorization, Response response) {
+        return refreshResponse(context, sent, sentAuthorization, response.header(Constants.ACCESS_TOKEN_HEADER_KEY),
+                response.header(Constants.REFRESH_TOKEN_HEADER_KEY), response.header(Constants.FRONT_TOKEN_HEADER_KEY),
+                response.header(Constants.CSRF_HEADER_KEY), response.code(), true);
+    }
+
+    static Change refreshResponse(Context context, SuperTokens.SessionSnapshot sent, String sentAuthorization,
+                                  SuperTokensCustomHttpURLConnection response) throws IOException {
+        return refreshResponse(context, sent, sentAuthorization, response.getHeaderField(Constants.ACCESS_TOKEN_HEADER_KEY),
+                response.getHeaderField(Constants.REFRESH_TOKEN_HEADER_KEY), response.getHeaderField(Constants.FRONT_TOKEN_HEADER_KEY),
+                response.getHeaderField(Constants.CSRF_HEADER_KEY), response.getResponseCode(), false);
+    }
+
+    private static Change refreshResponse(Context context, SuperTokens.SessionSnapshot sent, String sentAuthorization,
+                                          String access, String refreshToken, String front, String csrf, int status, boolean refreshSuccess) {
+        Change change;
+        synchronized (lock) {
+            SuperTokens.SessionSnapshot old = read(context);
+            if (old.generation != sent.generation) return null;
+            boolean ended = "remove".equalsIgnoreCase(front)
+                    || (status == SuperTokens.config.sessionExpiredStatusCode && front != null);
+            String sentRefreshToken = sent.authorization(true);
+            boolean headerRefresh = sentRefreshToken != null && sentRefreshToken.equals(sentAuthorization);
+            boolean success = status >= 200 && status < 300;
+            if (!headerRefresh || ended || !isIncompleteRefresh(access, refreshToken, front, success)) {
+                return response(context, sent.generation, access, refreshToken, front, csrf, status, true, false, refreshSuccess);
+            }
+            change = nonempty(refreshToken) == null ? new Change(old, false)
+                    : write(context, withRotatedRefreshToken(old, access, refreshToken, csrf), true);
+            change.incompleteRefresh = success;
+        }
+        wakeWaiters();
+        return change;
+    }
+
+    private static boolean isIncompleteRefresh(String access, String refreshToken, String front, boolean success) {
+        // A front token alone means the session moved to cookies. Errors normally carry no tokens.
+        if (refreshToken == null) return nonempty(access) != null || (success && nonempty(front) == null);
+        // An empty refresh token is an explicit clear, sent when the session moves to cookies.
+        return nonempty(front) == null || (refreshToken.length() > 0 && nonempty(access) == null);
+    }
+
+    // The server may already have retired the old refresh token, so a new one is kept even if the response is
+    // otherwise unusable. Keeping the old front token makes the next expiry check refresh again with the new one.
+    private static SuperTokens.SessionSnapshot withRotatedRefreshToken(SuperTokens.SessionSnapshot old, String access,
+                                                                       String refreshToken, String csrf) {
+        return new SuperTokens.SessionSnapshot(old.generation, nonempty(access) == null ? old.accessToken : access,
+                refreshToken, old.frontToken, csrf == null ? old.antiCsrfToken : nonempty(csrf), old.lastAccessTokenUpdate);
     }
 
     // Legacy partial writes are replacements: they cannot safely claim ownership of an in-flight request.
@@ -236,6 +293,8 @@ final class SessionStore {
     static final class Change {
         final SuperTokens.SessionSnapshot next;
         final boolean changed;
+        /** A 2xx refresh response that must not be reported as successful. */
+        boolean incompleteRefresh;
         final ArrayList<EventHandler.EventType> events = new ArrayList<EventHandler.EventType>();
         Change(SuperTokens.SessionSnapshot next, boolean changed) { this.next = next; this.changed = changed; }
 

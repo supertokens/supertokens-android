@@ -41,14 +41,6 @@ android {
         targetCompatibility JavaVersion.VERSION_1_8
     }
 
-    testOptions {
-        unitTests.all {
-            if (project.hasProperty('refreshTimeoutMillis')) {
-                systemProperty 'sun.net.client.defaultReadTimeout', project.property('refreshTimeoutMillis')
-            }
-        }
-    }
-
 }
 
 dependencies {

@@ -196,12 +196,13 @@ public class SuperTokensInterceptor implements Interceptor {
     }
 
     private static Utils.Unauthorised onUnauthorisedResponse(Utils.LocalSessionState preRequestLocalSessionState, Context applicationContext, Chain chain) {
+        Utils.Unauthorised nested = RefreshCoordinator.resolveNested(applicationContext, preRequestLocalSessionState);
+        if (nested != null) return nested;
         // this is intentionally not put in a loop because the loop in other projects is because locking has a timeout
         Response refreshResponse = null;
         SessionStore.Change change = null;
         try {
-            refreshAPILock.writeLock().lock();
-            SessionStore.enterRefreshLock();
+            RefreshCoordinator.lock(refreshAPILock);
             Utils.LocalSessionState postLockLocalSessionState = Utils.getLocalSessionState(applicationContext);
             if (postLockLocalSessionState.snapshot != preRequestLocalSessionState.snapshot) {
                 return new Utils.Unauthorised(Utils.Unauthorised.UnauthorisedStatus.RETRY);
@@ -242,8 +243,10 @@ public class SuperTokensInterceptor implements Interceptor {
             refreshRequest = refreshRequestBuilder.build();
             refreshResponse = makeRequest(chain, refreshRequest);
 
-            change = SessionStore.response(applicationContext, postLockLocalSessionState.snapshot.generation, refreshResponse, true);
+            change = SessionStore.refreshResponse(applicationContext, postLockLocalSessionState.snapshot,
+                    refreshResponse.request().header("Authorization"), refreshResponse);
             if (change == null) return new Utils.Unauthorised(Utils.Unauthorised.UnauthorisedStatus.RETRY);
+            if (change.incompleteRefresh) throw new IOException("Refresh response is missing session tokens");
             final int code = refreshResponse.code();
 
             if (code < 200 || code >= 300) {
@@ -278,8 +281,7 @@ public class SuperTokensInterceptor implements Interceptor {
             return new Utils.Unauthorised(Utils.Unauthorised.UnauthorisedStatus.API_ERROR, ioe);
 
         } finally {
-            refreshAPILock.writeLock().unlock();
-            SessionStore.leaveRefreshLock();
+            RefreshCoordinator.unlock(refreshAPILock);
             if (refreshResponse != null) {
                 refreshResponse.close();
             }
