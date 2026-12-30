@@ -127,13 +127,9 @@ final class SessionStore {
     }
 
     static Change response(Context context, long generation, SuperTokensCustomHttpURLConnection response, boolean refresh, boolean legacy) throws IOException {
-        return response(context, generation, response, refresh, legacy, true);
-    }
-
-    static Change response(Context context, long generation, SuperTokensCustomHttpURLConnection response, boolean refresh, boolean legacy, boolean refreshSuccess) throws IOException {
         return response(context, generation, response.getHeaderField(Constants.ACCESS_TOKEN_HEADER_KEY),
                 response.getHeaderField(Constants.REFRESH_TOKEN_HEADER_KEY), response.getHeaderField(Constants.FRONT_TOKEN_HEADER_KEY),
-                response.getHeaderField(Constants.CSRF_HEADER_KEY), response.getResponseCode(), refresh, legacy, refreshSuccess);
+                response.getHeaderField(Constants.CSRF_HEADER_KEY), response.getResponseCode(), refresh, legacy, true);
     }
 
     private static Change response(Context context, long generation, String access, String refreshToken,
@@ -142,9 +138,6 @@ final class SessionStore {
         synchronized (lock) {
             SuperTokens.SessionSnapshot old = read(context);
             if (old.generation != generation) return null;
-            if (refresh && isIncompleteRefresh(old, access, refreshToken, front, status)) {
-                return Change.incompleteRefresh(old);
-            }
             boolean remove = "remove".equalsIgnoreCase(front)
                     || (refresh && status == SuperTokens.config.sessionExpiredStatusCode && front != null);
             boolean changed = legacy || remove || access != null || refreshToken != null || front != null || csrf != null;
@@ -188,12 +181,55 @@ final class SessionStore {
         return change;
     }
 
-    // A header session must get a new refresh token back. Using the new access token without it would make the
-    // server treat our stored refresh token as stolen. A front token alone means the session moved to cookies.
-    private static boolean isIncompleteRefresh(SuperTokens.SessionSnapshot session, String access, String refreshToken,
-                                               String front, int status) {
-        return status >= 200 && status < 300 && session.authorization(true) != null && !"remove".equalsIgnoreCase(front)
-                && nonempty(refreshToken) == null && (nonempty(access) != null || front == null);
+    /** @param sentAuthorization the Authorization header that was sent, which app code may have replaced */
+    static Change refreshResponse(Context context, SuperTokens.SessionSnapshot sent, String sentAuthorization, Response response) {
+        return refreshResponse(context, sent, sentAuthorization, response.header(Constants.ACCESS_TOKEN_HEADER_KEY),
+                response.header(Constants.REFRESH_TOKEN_HEADER_KEY), response.header(Constants.FRONT_TOKEN_HEADER_KEY),
+                response.header(Constants.CSRF_HEADER_KEY), response.code(), true);
+    }
+
+    static Change refreshResponse(Context context, SuperTokens.SessionSnapshot sent, String sentAuthorization,
+                                  SuperTokensCustomHttpURLConnection response) throws IOException {
+        return refreshResponse(context, sent, sentAuthorization, response.getHeaderField(Constants.ACCESS_TOKEN_HEADER_KEY),
+                response.getHeaderField(Constants.REFRESH_TOKEN_HEADER_KEY), response.getHeaderField(Constants.FRONT_TOKEN_HEADER_KEY),
+                response.getHeaderField(Constants.CSRF_HEADER_KEY), response.getResponseCode(), false);
+    }
+
+    private static Change refreshResponse(Context context, SuperTokens.SessionSnapshot sent, String sentAuthorization,
+                                          String access, String refreshToken, String front, String csrf, int status, boolean refreshSuccess) {
+        Change change;
+        synchronized (lock) {
+            SuperTokens.SessionSnapshot old = read(context);
+            if (old.generation != sent.generation) return null;
+            boolean ended = "remove".equalsIgnoreCase(front)
+                    || (status == SuperTokens.config.sessionExpiredStatusCode && front != null);
+            String sentRefreshToken = sent.authorization(true);
+            boolean headerRefresh = sentRefreshToken != null && sentRefreshToken.equals(sentAuthorization);
+            boolean success = status >= 200 && status < 300;
+            if (!headerRefresh || ended || !isIncompleteRefresh(access, refreshToken, front, success)) {
+                return response(context, sent.generation, access, refreshToken, front, csrf, status, true, false, refreshSuccess);
+            }
+            change = nonempty(refreshToken) == null ? new Change(old, false)
+                    : write(context, withRotatedRefreshToken(old, access, refreshToken, csrf), true);
+            change.incompleteRefresh = success;
+        }
+        wakeWaiters();
+        return change;
+    }
+
+    private static boolean isIncompleteRefresh(String access, String refreshToken, String front, boolean success) {
+        // A front token alone means the session moved to cookies. Errors normally carry no tokens.
+        if (refreshToken == null) return nonempty(access) != null || (success && nonempty(front) == null);
+        // An empty refresh token is an explicit clear, sent when the session moves to cookies.
+        return nonempty(front) == null || (refreshToken.length() > 0 && nonempty(access) == null);
+    }
+
+    // The server may already have retired the old refresh token, so a new one is kept even if the response is
+    // otherwise unusable. Keeping the old front token makes the next expiry check refresh again with the new one.
+    private static SuperTokens.SessionSnapshot withRotatedRefreshToken(SuperTokens.SessionSnapshot old, String access,
+                                                                       String refreshToken, String csrf) {
+        return new SuperTokens.SessionSnapshot(old.generation, nonempty(access) == null ? old.accessToken : access,
+                refreshToken, old.frontToken, csrf == null ? old.antiCsrfToken : nonempty(csrf), old.lastAccessTokenUpdate);
     }
 
     // Legacy partial writes are replacements: they cannot safely claim ownership of an in-flight request.
@@ -257,17 +293,10 @@ final class SessionStore {
     static final class Change {
         final SuperTokens.SessionSnapshot next;
         final boolean changed;
-        final boolean incompleteRefresh;
+        /** A 2xx refresh response that must not be reported as successful. */
+        boolean incompleteRefresh;
         final ArrayList<EventHandler.EventType> events = new ArrayList<EventHandler.EventType>();
-        Change(SuperTokens.SessionSnapshot next, boolean changed) { this(next, changed, false); }
-
-        private Change(SuperTokens.SessionSnapshot next, boolean changed, boolean incompleteRefresh) {
-            this.next = next;
-            this.changed = changed;
-            this.incompleteRefresh = incompleteRefresh;
-        }
-
-        static Change incompleteRefresh(SuperTokens.SessionSnapshot unchanged) { return new Change(unchanged, false, true); }
+        Change(SuperTokens.SessionSnapshot next, boolean changed) { this.next = next; this.changed = changed; }
 
         boolean current() { synchronized (lock) { return snapshot == next; } }
 

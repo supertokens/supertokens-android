@@ -302,19 +302,22 @@ public class SuperTokensHttpURLConnection {
             setAuthorizationHeaderIfRequiredForRefresh(refreshTokenConnection, postLockLocalSessionState.snapshot);
 
             Map<String, String> customRefreshHeaders = SuperTokens.config.customHeaderMapper.getRequestHeaders(CustomHeaderProvider.RequestType.REFRESH);
+            // Tracked here because HttpURLConnection does not let us read this header back.
+            String sentAuthorization = postLockLocalSessionState.snapshot.authorization(true);
             if (customRefreshHeaders != null) {
                 for (Map.Entry<String, String> entry : customRefreshHeaders.entrySet()) {
                     refreshTokenConnection.setRequestProperty(entry.getKey(), entry.getValue());
+                    if ("Authorization".equalsIgnoreCase(entry.getKey())) sentAuthorization = entry.getValue();
                 }
             }
 
             refreshTokenConnection.connect();
 
             final int responseCode = refreshTokenConnection.getResponseCode();
-            change = SessionStore.response(applicationContext, postLockLocalSessionState.snapshot.generation,
-                    new SuperTokensCustomHttpURLConnection(refreshTokenConnection, applicationContext, false, postLockLocalSessionState.snapshot), true, false, false);
+            change = SessionStore.refreshResponse(applicationContext, postLockLocalSessionState.snapshot, sentAuthorization,
+                    new SuperTokensCustomHttpURLConnection(refreshTokenConnection, applicationContext, false, postLockLocalSessionState.snapshot));
             if (change == null) return new Utils.Unauthorised(Utils.Unauthorised.UnauthorisedStatus.RETRY);
-            if (change.incompleteRefresh) throw new IOException("Refresh response is missing the refresh token");
+            if (change.incompleteRefresh) throw new IOException("Refresh response is missing session tokens");
             final URL responseUrl = refreshTokenUrl;
             final HttpURLConnection responseConnection = refreshTokenConnection;
             SessionStore.saveCookies(change, new SessionStore.CookieWrite() {

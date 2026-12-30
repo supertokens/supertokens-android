@@ -342,8 +342,113 @@ public class RefreshCoordinationTest {
         assertRefreshFailsButKeepsSession(tokens("new").removeHeader("st-refresh-token"));
     }
 
-    @Test public void headerRefreshWithEmptyRefreshTokenIsNotPublished() throws Exception {
-        assertRefreshFailsButKeepsSession(tokens("new").setHeader("st-refresh-token", ""));
+    @Test public void emptyRefreshTokenWithoutFrontTokenIsNotPublished() throws Exception {
+        assertRefreshFailsButKeepsSession(tokens("new").setHeader("st-refresh-token", "").removeHeader("front-token"));
+    }
+
+    @Test public void failedRefreshDoesNotStoreAccessTokenWithoutRefreshToken() throws Exception {
+        assertRefreshFailsButKeepsSession(tokens("new").setResponseCode(503).removeHeader("st-refresh-token"));
+    }
+
+    @Test public void unauthorisedWithoutFrontTokenDoesNotStoreAccessToken() throws Exception {
+        assertRefreshFailsButKeepsSession(new MockResponse().setResponseCode(401).setHeader("st-access-token", "new-access"));
+    }
+
+    @Test public void unauthorisedWithAccessTokenStillClearsSession() throws Exception {
+        for (String front : Arrays.asList("remove", front(VALID))) {
+            startProcess(session("old", VALID), "header");
+            server.enqueue(new MockResponse().setResponseCode(401)
+                    .setHeader("st-access-token", "new-access").setHeader("front-token", front));
+            assertFalse(SuperTokens.attemptRefreshingSession(context));
+            assertNull(SuperTokens.getSessionSnapshot(context).refreshToken);
+            assertNull(SuperTokens.getSessionSnapshot(context).accessToken);
+        }
+    }
+
+    private List<Callable<?>> refreshOnEachTransport() {
+        return Arrays.<Callable<?>>asList(() -> SuperTokens.attemptRefreshingSession(context), () -> okHttp("/ordinary"));
+    }
+
+    @Test public void sessionMovedToCookiesWithExposedAccessTokenIsPublished() throws Exception {
+        releaseRefresh.countDown();
+        for (Callable<?> refresh : refreshOnEachTransport()) {
+            startProcess(session("old", VALID), "header");
+            events.clear();
+            server.setDispatcher(new Dispatcher() {
+                @Override public MockResponse dispatch(RecordedRequest request) {
+                    if (request.getPath().equals(REFRESH)) return tokens("new").setHeader("st-refresh-token", "");
+                    return new MockResponse().setResponseCode(request.getHeader("Authorization") == null ? 200 : 401);
+                }
+            });
+            refresh.call();
+            SuperTokens.SessionSnapshot snapshot = SuperTokens.getSessionSnapshot(context);
+            assertEquals("new-access", snapshot.accessToken);
+            assertNull(snapshot.refreshToken);
+            assertEquals(Collections.singletonList(EventHandler.EventType.REFRESH_SESSION), events);
+        }
+    }
+
+    private void assertCookieRefreshIsPublished(Callable<?> refresh) throws Exception {
+        startProcess(session("old", VALID), "header");
+        events.clear();
+        releaseRefresh.countDown();
+        serveGatedRefresh(tokens("new").removeHeader("st-refresh-token"));
+        refresh.call();
+        assertEquals("new-access", SuperTokens.getSessionSnapshot(context).accessToken);
+        assertEquals(Collections.singletonList(EventHandler.EventType.REFRESH_SESSION), events);
+    }
+
+    @Test public void headerProviderReplacingAuthorizationMakesItACookieRefresh() throws Exception {
+        headerProvider = type -> Collections.singletonMap("authorization", "Basic gateway");
+        for (Callable<?> refresh : refreshOnEachTransport()) assertCookieRefreshIsPublished(refresh);
+    }
+
+    @Test public void downstreamInterceptorReplacingAuthorizationMakesItACookieRefresh() throws Exception {
+        client = client(chain -> chain.request().url().encodedPath().equals(REFRESH)
+                ? chain.proceed(chain.request().newBuilder().header("Authorization", "Basic gateway").build())
+                : chain.proceed(chain.request()));
+        assertCookieRefreshIsPublished(() -> okHttp("/ordinary"));
+    }
+
+    private void assertKeepsRotatedRefreshToken(MockResponse incomplete, String expectedAccess) throws Exception {
+        for (Callable<?> refresh : refreshOnEachTransport()) {
+            startProcess(session("old", 0), "header");
+            events.clear();
+            List<String> refreshAuthorizations = new CopyOnWriteArrayList<>();
+            server.setDispatcher(new Dispatcher() {
+                @Override public MockResponse dispatch(RecordedRequest request) {
+                    if (!request.getPath().equals(REFRESH)) return new MockResponse().setResponseCode(401);
+                    refreshAuthorizations.add(request.getHeader("Authorization"));
+                    return refreshAuthorizations.size() == 1 ? incomplete : tokens("newest");
+                }
+            });
+            try { refresh.call(); fail("incomplete refresh reported success"); } catch (IOException expected) { }
+            assertTrue("unexpected events " + events, events.isEmpty());
+            killAndRestartProcess();
+            SuperTokens.SessionSnapshot snapshot = SuperTokens.getSessionSnapshot(context);
+            assertEquals("new-refresh", snapshot.refreshToken);
+            assertEquals(expectedAccess, snapshot.accessToken);
+            assertEquals("the expired front token must keep triggering a refresh", front(0), snapshot.frontToken);
+            assertEquals("newest-access", SuperTokens.getAccessToken(context));
+            assertEquals(Arrays.asList("Bearer old-refresh", "Bearer new-refresh"), refreshAuthorizations);
+        }
+    }
+
+    @Test public void refreshWithoutAccessTokenKeepsRotatedRefreshToken() throws Exception {
+        assertKeepsRotatedRefreshToken(tokens("new").removeHeader("st-access-token"), "old-access");
+    }
+
+    @Test public void refreshWithoutFrontTokenKeepsRotatedTokens() throws Exception {
+        assertKeepsRotatedRefreshToken(tokens("new").removeHeader("front-token"), "new-access");
+    }
+
+    @Test public void refreshWithOnlyRefreshTokenKeepsIt() throws Exception {
+        assertKeepsRotatedRefreshToken(new MockResponse().setHeader("st-refresh-token", "new-refresh"), "old-access");
+    }
+
+    @Test public void failedRefreshKeepsRotatedRefreshToken() throws Exception {
+        assertKeepsRotatedRefreshToken(
+                new MockResponse().setResponseCode(503).setHeader("st-refresh-token", "new-refresh"), "old-access");
     }
 
     @Test public void headerRefreshWithoutAnyTokensIsNotPublished() throws Exception {

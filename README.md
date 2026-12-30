@@ -109,5 +109,7 @@ not block waiting for session-changing work on another thread.
 
 A failed refresh that does not clear the session (a server error, a timeout, or a 401
 without a `front-token` header) keeps the tokens and emits no `UNAUTHORISED` or `SIGN_OUT`
-event. In header mode, a successful refresh response without a new refresh token is
-treated as a failed refresh.
+event. In header mode, a 2xx refresh response that lacks any session token is treated as a
+failed refresh. A new access token is never stored without its refresh token, but a new refresh
+token is always kept, because the server may already have retired the old one. An empty
+refresh token header is an explicit clear, sent when a session moves to cookies.

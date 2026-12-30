@@ -243,9 +243,10 @@ public class SuperTokensInterceptor implements Interceptor {
             refreshRequest = refreshRequestBuilder.build();
             refreshResponse = makeRequest(chain, refreshRequest);
 
-            change = SessionStore.response(applicationContext, postLockLocalSessionState.snapshot.generation, refreshResponse, true);
+            change = SessionStore.refreshResponse(applicationContext, postLockLocalSessionState.snapshot,
+                    refreshResponse.request().header("Authorization"), refreshResponse);
             if (change == null) return new Utils.Unauthorised(Utils.Unauthorised.UnauthorisedStatus.RETRY);
-            if (change.incompleteRefresh) throw new IOException("Refresh response is missing the refresh token");
+            if (change.incompleteRefresh) throw new IOException("Refresh response is missing session tokens");
             final int code = refreshResponse.code();
 
             if (code < 200 || code >= 300) {
